@@ -5796,20 +5796,8 @@ func TestInit_stateStore_configChanges(t *testing.T) {
 		// Create a temporary working directory with state store configuration
 		// that doesn't match the backend state file
 		td := t.TempDir()
-		testCopyDir(t, testFixturePath("state-store-changed/store-config"), td)
+		testCopyDir(t, testFixturePath("state-store-changed/store-config-with-dev-override"), td)
 		t.Chdir(td)
-
-		// Sneakily change the backend state file to say that the last init
-		// used a dev_override provider, too
-		backendStatePath := filepath.Join(td, DefaultDataDir, DefaultStateFilename)
-		contents, err := os.ReadFile(backendStatePath)
-		if err != nil {
-			t.Fatal("Failed to read backend state file:", err)
-		}
-		newContents := bytes.Replace(contents, []byte(`managed_by_terraform`), []byte(`dev_override`), 1)
-		if err := os.WriteFile(backendStatePath, newContents, 0644); err != nil {
-			t.Fatal("Failed to write backend state file:", err)
-		}
 
 		mockProvider := mockPluggableStateStorageProvider()
 		mockProvider.GetStatesResponse = &providers.GetStatesResponse{States: []string{"default"}} // The previous init implied by this test scenario would have created the default workspace.
