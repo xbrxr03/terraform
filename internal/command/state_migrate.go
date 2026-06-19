@@ -4,13 +4,22 @@
 package command
 
 import (
+	"context"
 	"fmt"
+	"maps"
 	"os"
+	"sort"
 	"strings"
 
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/terraform/internal/addrs"
 	"github.com/hashicorp/terraform/internal/command/arguments"
 	"github.com/hashicorp/terraform/internal/command/views"
+	"github.com/hashicorp/terraform/internal/configs"
 	"github.com/hashicorp/terraform/internal/depsfile"
+	"github.com/hashicorp/terraform/internal/getproviders"
+	"github.com/hashicorp/terraform/internal/getproviders/providerreqs"
+	"github.com/hashicorp/terraform/internal/providercache"
 	"github.com/hashicorp/terraform/internal/tfdiags"
 )
 
@@ -18,6 +27,10 @@ import (
 // the state file from one location to another
 type StateMigrateCommand struct {
 	Meta
+
+	// incompleteProviders is necessary here to coordinate separate
+	// provider installation and lock file update processes.
+	incompleteProviders []string
 }
 
 func (c *StateMigrateCommand) Run(rawArgs []string) int {
@@ -34,7 +47,13 @@ func (c *StateMigrateCommand) Run(rawArgs []string) int {
 		return 1
 	}
 
+	// FIXME: the -input flag value is needed but there is no clear path to pass
+	// this value down, so we continue to mutate the Meta object state for now.
 	c.Meta.input = args.InputEnabled
+
+	// Command can be aborted by interruption signals
+	ctx, done := c.InterruptibleContext(c.CommandContext())
+	defer done()
 
 	if args.SourceLockFilePath != "" {
 		if _, err := os.Stat(args.SourceLockFilePath); err != nil {
@@ -107,26 +126,40 @@ func (c *StateMigrateCommand) Run(rawArgs []string) int {
 		source = fmt.Sprintf("state store %q (%s)", smi.StateStore.Type,
 			smi.StateStore.ProviderAddr)
 
-		srcLocks, srcLockDiags := depsfile.LoadLocksFromFile(args.SourceLockFilePath)
+		// Get source provider requirements
+		srcReq := make(providerreqs.Requirements, 1)
+		srcReq[smi.StateStoreProvider.Type] = smi.StateStoreProvider.VersionConstraints
+
+		// Load any pre-existing source provider lock file.
+		srcLocks, srcLockDiags := c.readLockedDependenciesFromPath(args.SourceLockFilePath)
+		diags = diags.Append(srcLockDiags)
 		if srcLockDiags.HasErrors() {
-			diags = diags.Append(srcLockDiags)
 			stateMigrate.Diagnostics(diags)
 			return 1
-		} else {
-			diags = diags.Append(srcLockDiags)
+		}
 
-			srcB, _, _, srcDiags := c.Meta.stateStoreInitFromConfig(smi.StateStore, srcLocks)
-			diags = diags.Append(srcDiags)
-			if !diags.HasErrors() {
-				migrateOpts.SourceType = smi.StateStore.Type
-				migrateOpts.Source = srcB
-			}
+		upgrade := false // The first provider download step will never be an upgrade. Either it's constrained by a preexisting lock or there is no lock.
+		_, sourceLock, srcProviderDiags := c.getSingleProvider(ctx, srcReq, srcLocks, upgrade, MigrationSource, stateMigrate)
+		diags = diags.Append(srcProviderDiags)
+		if srcProviderDiags.HasErrors() {
+			stateMigrate.Diagnostics(diags)
+			return 1
+		}
+
+		diags = diags.Append(srcLockDiags)
+
+		srcB, _, _, srcDiags := c.Meta.stateStoreInitFromConfig(smi.StateStore, sourceLock)
+		diags = diags.Append(srcDiags)
+		if !diags.HasErrors() {
+			migrateOpts.SourceType = smi.StateStore.Type
+			migrateOpts.Source = srcB
 		}
 	}
 
 	// Load the destination backend
 	rootMod := cfg.Module
 	var destination string
+	var destinationLock *depsfile.Locks // This should only contain a single lock, if non nil. Used to update the dependency lock file on disk.
 	if rootMod.Backend != nil {
 		destination = fmt.Sprintf("backend %q", rootMod.Backend.Type)
 
@@ -140,20 +173,44 @@ func (c *StateMigrateCommand) Run(rawArgs []string) int {
 		destination = fmt.Sprintf("state store %q (%s)", rootMod.StateStore.Type,
 			rootMod.StateStore.ProviderAddr)
 
-		dstLocks, dstLockDiags := depsfile.LoadLocksFromFile(args.DestinationLockFilePath)
-		if dstLockDiags.HasErrors() {
-			diags = diags.Append(dstLockDiags)
+		// Get single required_providers entry for state store provider.
+		dstReq, dstReqDiags := c.getDestinationStateStoreProviderRequirements(rootMod.StateStore.ProviderAddr, rootMod.ProviderRequirements)
+		diags = diags.Append(dstReqDiags)
+		if dstReqDiags.HasErrors() {
 			stateMigrate.Diagnostics(diags)
 			return 1
-		} else {
-			diags = diags.Append(dstLockDiags)
+		}
 
-			dstB, _, _, dstDiags := c.Meta.stateStoreInitFromConfig(rootMod.StateStore, dstLocks)
-			diags = diags.Append(dstDiags)
-			if !diags.HasErrors() {
-				migrateOpts.DestinationType = rootMod.StateStore.Type
-				migrateOpts.Destination = dstB
-			}
+		// Load any pre-existing destination provider lock file.
+		dstLocks, dstLockDiags := c.readLockedDependenciesFromPath(args.DestinationLockFilePath)
+		diags = diags.Append(dstLockDiags)
+		if dstLockDiags.HasErrors() {
+			stateMigrate.Diagnostics(diags)
+			return 1
+		}
+
+		// Perform download of the destination provider.
+		// This may be controlled by a pre-existing lock from above or not, therefore the returned
+		// lock for the destination state store may not already be in the lock file.
+		//
+		// We only pass in a single required provider, so we expect a single lock to be
+		// returned. This will be added the dependency lock file after a successful migration.
+		upgrade := false // TODO - control this by -upgrade flag
+		var dstProviderDiags tfdiags.Diagnostics
+		_, destinationLock, dstProviderDiags = c.getSingleProvider(ctx, dstReq, dstLocks, upgrade, MigrationDestination, stateMigrate)
+		diags = diags.Append(dstProviderDiags)
+		if dstProviderDiags.HasErrors() {
+			stateMigrate.Diagnostics(diags)
+			return 1
+		}
+
+		diags = diags.Append(dstLockDiags)
+
+		dstB, _, _, dstDiags := c.Meta.stateStoreInitFromConfig(rootMod.StateStore, destinationLock)
+		diags = diags.Append(dstDiags)
+		if !diags.HasErrors() {
+			migrateOpts.DestinationType = rootMod.StateStore.Type
+			migrateOpts.Destination = dstB
 		}
 	} else {
 		diags = diags.Append(tfdiags.Sourceless(
@@ -177,6 +234,27 @@ func (c *StateMigrateCommand) Run(rawArgs []string) int {
 		diags = diags.Append(fmt.Errorf("migration failed: %w", err))
 		stateMigrate.Diagnostics(diags)
 		return 1
+	}
+
+	// After a successful migration to a state store, we must make sure the dependency lock file contains the
+	// details of the destination state store provider.
+	if rootMod.StateStore != nil {
+		originalLocks, originalLockDiags := c.lockedDependencies()
+		diags = diags.Append(originalLockDiags)
+		if originalLockDiags.HasErrors() {
+			stateMigrate.Diagnostics(diags)
+			return 1
+		}
+		output, depLockFileDiags := c.saveDependencyLockFile(originalLocks, destinationLock, stateMigrate)
+		diags = diags.Append(depLockFileDiags)
+		if depLockFileDiags.HasErrors() {
+			stateMigrate.Diagnostics(diags)
+			return 1
+		}
+
+		if output {
+			stateMigrate.LogInitMessage(views.EmptyMessage)
+		}
 	}
 
 	stateMigrate.Diagnostics(diags)
@@ -213,4 +291,245 @@ Options:
 
 func (c *StateMigrateCommand) Synopsis() string {
 	return "Migrate the state from one location to another"
+}
+
+const (
+	MigrationSource      = "source"
+	MigrationDestination = "destination"
+)
+
+func (c *StateMigrateCommand) getDestinationStateStoreProviderRequirements(provider addrs.Provider, configReqs *configs.RequiredProviders) (providerreqs.Requirements, tfdiags.Diagnostics) {
+	var diags tfdiags.Diagnostics
+	req := make(providerreqs.Requirements, 1)
+
+	if configReqs == nil {
+		panic(fmt.Sprintf("expected one provider requirement for the destination state store provider %q, but received empty data about required providers.", provider))
+	}
+
+	for providerReq := range maps.Values(configReqs.RequiredProviders) {
+		if providerReq.Type.Equals(provider) {
+			con, err := providerreqs.ParseVersionConstraints(providerReq.Requirement.Required.String())
+			if err != nil {
+				diags = diags.Append(&hcl.Diagnostic{
+					Severity: hcl.DiagError,
+					Summary:  "Invalid version constraint syntax for state store provider",
+					// The errors returned by ParseVersionConstraint already include
+					// the section of input that was incorrect, so we don't need to
+					// include that here.
+					Detail:  fmt.Sprintf("Incorrect version constraint syntax: %s.", err.Error()),
+					Subject: providerReq.Requirement.DeclRange.Ptr(),
+				})
+			}
+			req[providerReq.Type] = con
+		}
+	}
+	if len(req) != 1 {
+		panic(fmt.Sprintf("expected exactly one provider requirement for the destination state store provider %q, got %d", provider, len(req)))
+	}
+
+	return req, diags
+}
+
+// saveDependencyLockFile overwrites the contents of the dependency lock file.
+// The calling code is expected to provide:
+// 1. the previous locks (if any)
+// 2. the lock for the destination state store provider (if any)
+func (c *StateMigrateCommand) saveDependencyLockFile(previousLocks, locksWithDstProvider *depsfile.Locks, view views.StateMigrate) (output bool, diags tfdiags.Diagnostics) {
+	// Get the combination of locks from both potential provider download steps.
+	newLocks := c.mergeLockedDependencies(previousLocks, locksWithDstProvider)
+
+	// If the provider dependencies have changed since the last run then we'll
+	// say a little about that in case the reader wasn't expecting a change.
+	if !newLocks.Equal(previousLocks) {
+		// Jump in here and add a warning if any of the providers are incomplete.
+		if len(c.incompleteProviders) > 0 {
+			// We don't really care about the order here, we just want the
+			// output to be deterministic.
+			sort.Slice(c.incompleteProviders, func(i, j int) bool {
+				return c.incompleteProviders[i] < c.incompleteProviders[j]
+			})
+			diags = diags.Append(tfdiags.Sourceless(
+				tfdiags.Warning,
+				incompleteLockFileInformationHeader,
+				fmt.Sprintf(
+					incompleteLockFileInformationBody,
+					strings.Join(c.incompleteProviders, "\n  - "),
+					getproviders.CurrentPlatform.String())))
+		}
+		if previousLocks.Empty() {
+			// A change from empty to non-empty is special because it suggests
+			// we're running "terraform init" for the first time against a
+			// new configuration. In that case we'll take the opportunity to
+			// say a little about what the dependency lock file is, for new
+			// users or those who are upgrading from a previous Terraform
+			// version that didn't have dependency lock files.
+			view.LogInitMessage(views.LockInfo)
+			output = true
+		} else {
+			view.LogInitMessage(views.DependenciesLockChangesInfo)
+			output = true
+		}
+		lockFileDiags := c.replaceLockedDependencies(newLocks)
+		diags = diags.Append(lockFileDiags)
+	}
+	return output, diags
+}
+
+// getSingleProvider is used to download the source and/or destination state store providers during a state migration.
+// Download of the up to 2 providers is kept separate due to:
+// - Potential for downloading different versions of the same provider
+// - Need to keep the locks separate for source and destination providers; destination providers are added to the dependency lock file.
+func (c *StateMigrateCommand) getSingleProvider(ctx context.Context, reqs providerreqs.Requirements, locks *depsfile.Locks, upgrade bool, location string, view views.StateMigrate) (output bool, resultingLock *depsfile.Locks, diags tfdiags.Diagnostics) {
+	ctx, span := tracer.Start(ctx, "install state migration "+location+" provider")
+	defer span.End()
+
+	// We expect to download only one provider
+	if len(reqs) != 1 {
+		panic(fmt.Sprintf("expected exactly one provider requirement for the destination state store provider, got %d", len(reqs)))
+	}
+
+	// Check for legacy provider addresses.
+	for providerAddr := range reqs {
+		if providerAddr.IsLegacy() {
+			diags = diags.Append(tfdiags.Sourceless(
+				tfdiags.Error,
+				"Invalid legacy provider address",
+				fmt.Sprintf(
+					"This configuration or its associated state refers to the unqualified provider %q.\n\nYou must complete the Terraform 0.13 upgrade process before upgrading to later versions.",
+					providerAddr.Type,
+				),
+			))
+		}
+	}
+	if diags.HasErrors() {
+		return false, nil, diags
+	}
+
+	// Use a source that looks for providers in all of the standard locations,
+	// possibly customized by the user in CLI config.
+	inst := c.providerInstaller()
+
+	// Because we're currently just streaming a series of events sequentially
+	// into the terminal, we're showing only a subset of the events to keep
+	// things relatively concise. Later it'd be nice to have a progress UI
+	// where statuses update in-place, but we can't do that as long as we
+	// are shimming our vt100 output to the legacy console API on Windows.
+	evts := &providercache.InstallerEvents{
+		PendingProviders: func(reqs map[addrs.Provider]getproviders.VersionConstraints) {
+			view.LogInitMessage(views.InitializingStateStoreProviderPluginMessage, location)
+		},
+		ProviderAlreadyInstalled: providerAlreadyInstalledCallbackForStateMigrate(view),
+		BuiltInProviderAvailable: builtInProviderAvailableCallbackForStateMigrate(view),
+		BuiltInProviderFailure:   builtInProviderFailureCallback(&diags),
+		QueryPackagesBegin: func(provider addrs.Provider, versionConstraints getproviders.VersionConstraints, locked bool) {
+			if locked {
+				view.LogInitMessage(views.ReusingPreviousVersionInfo, provider.ForDisplay())
+			} else {
+				if len(versionConstraints) > 0 {
+					view.LogInitMessage(views.FindingMatchingVersionMessage, provider.ForDisplay(), getproviders.VersionConstraintsString(versionConstraints))
+				} else {
+					view.LogInitMessage(views.FindingLatestVersionMessage, provider.ForDisplay())
+				}
+			}
+		},
+		LinkFromCacheBegin:   linkFromCacheBeginCallbackForStateMigrate(view),
+		FetchPackageBegin:    fetchPackageBeginCallbackForStateMigrate(view),
+		QueryPackagesFailure: queryPackagesFailureCallback(&diags, ctx, inst.ProviderSource(), reqs, nil),
+		QueryPackagesWarning: queryPackagesWarningCallback(&diags),
+		LinkFromCacheFailure: linkFromCacheFailureCallback(&diags),
+		FetchPackageFailure:  fetchPackageFailureCallback(&diags, reqs),
+		FetchPackageSuccess:  fetchPackageSuccessCallbackForStateMigrate(view),
+		ProvidersLockUpdated: providersLockUpdatedCallback(&c.incompleteProviders),
+		ProvidersFetched:     providersFetchedCallbackForStateMigrate(view),
+	}
+	ctx = evts.OnContext(ctx)
+
+	mode := providercache.InstallNewProvidersOnly
+	if upgrade {
+		mode = providercache.InstallUpgrades
+	}
+
+	newLocks, err := inst.EnsureProviderVersions(ctx, locks, reqs, mode)
+	if ctx.Err() == context.Canceled {
+		diags = diags.Append(fmt.Errorf("Provider installation was canceled by an interrupt signal."))
+		view.Diagnostics(diags)
+		return true, nil, diags
+	}
+	if err != nil {
+		// The errors captured in "err" should be redundant with what we
+		// received via the InstallerEvents callbacks above, so we'll
+		// just return those as long as we have some.
+		if !diags.HasErrors() {
+			diags = diags.Append(err)
+		}
+
+		return true, nil, diags
+	}
+
+	return true, newLocks, diags
+}
+
+// providerAlreadyInstalledCallbackForStateMigrate is a state migrate command variant of `providerAlreadyInstalledCallback`.
+// It has matching logic but uses the different command's view interface.
+func providerAlreadyInstalledCallbackForStateMigrate(view views.StateMigrate) func(provider addrs.Provider, selectedVersion getproviders.Version) {
+	return func(provider addrs.Provider, selectedVersion getproviders.Version) {
+		view.LogInitMessage(views.ProviderAlreadyInstalledMessage, provider.ForDisplay(), selectedVersion)
+	}
+}
+
+// providerAlreadyInstalledCallbackForStateMigrate is a state migrate command variant of `providerAlreadyInstalledCallback`.
+// It has matching logic but uses the different command's view interface.
+func builtInProviderAvailableCallbackForStateMigrate(view views.StateMigrate) func(provider addrs.Provider) {
+	return func(provider addrs.Provider) {
+		view.LogInitMessage(views.BuiltInProviderAvailableMessage, provider.ForDisplay())
+	}
+}
+
+// linkFromCacheBeginCallbackForStateMigrate is a state migrate command variant of `linkFromCacheBeginCallback`.
+// It has matching logic but uses the different command's view interface.
+func linkFromCacheBeginCallbackForStateMigrate(view views.StateMigrate) func(provider addrs.Provider, version getproviders.Version, cacheRoot string) {
+	return func(provider addrs.Provider, version getproviders.Version, cacheRoot string) {
+		view.LogInitMessage(views.UsingProviderFromCacheDirInfo, provider.ForDisplay(), version)
+	}
+}
+
+// fetchPackageBeginCallbackForStateMigrate is a state migrate command variant of `fetchPackageBeginCallback`.
+// It has matching logic but uses the different command's view interface.
+func fetchPackageBeginCallbackForStateMigrate(view views.StateMigrate) func(provider addrs.Provider, version getproviders.Version, location getproviders.PackageLocation) {
+	return func(provider addrs.Provider, version getproviders.Version, location getproviders.PackageLocation) {
+		view.LogInitMessage(views.InstallingProviderMessage, provider.ForDisplay(), version)
+	}
+}
+
+// fetchPackageSuccessCallbackForStateMigrate is a state migrate command variant of `fetchPackageSuccessCallback`.
+// It has matching logic but uses the different command's view interface.
+func fetchPackageSuccessCallbackForStateMigrate(view views.StateMigrate) func(provider addrs.Provider, version getproviders.Version, localDir string, authResult *getproviders.PackageAuthenticationResult) {
+	return func(provider addrs.Provider, version getproviders.Version, localDir string, authResult *getproviders.PackageAuthenticationResult) {
+		var keyID string
+		if authResult != nil && authResult.ThirdPartySigned() {
+			keyID = authResult.KeyID
+		}
+		if keyID != "" {
+			keyID = view.PrepareMessage(views.KeyID, keyID)
+		}
+
+		view.LogInitMessage(views.InstalledProviderVersionInfo, provider.ForDisplay(), version, authResult, keyID)
+	}
+}
+
+// providersFetchedCallbackForStateMigrate is a state migrate command variant of `providersFetchedCallback`.
+// It has matching logic but uses the different command's view interface.
+func providersFetchedCallbackForStateMigrate(view views.StateMigrate) func(authResults map[addrs.Provider]*getproviders.PackageAuthenticationResult) {
+	return func(authResults map[addrs.Provider]*getproviders.PackageAuthenticationResult) {
+		thirdPartySigned := false
+		for _, authResult := range authResults {
+			if authResult.ThirdPartySigned() {
+				thirdPartySigned = true
+				break
+			}
+		}
+		if thirdPartySigned {
+			view.LogInitMessage(views.PartnerAndCommunityProvidersMessage)
+		}
+	}
 }
