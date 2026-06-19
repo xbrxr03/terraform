@@ -213,9 +213,9 @@ func TestStateMigrate_fromStateStoreToStateStore_inSingleProvider(t *testing.T) 
 		t.Chdir(wd.RootModuleDir())
 
 		// In this scenario, there is no provider in the dep lock file
-		// Achieve this by truncating the dep lock file from the copied fixtures
-		if err := os.Truncate(filepath.Join(wd.RootModuleDir(), dependencyLockFilename), 0); err != nil {
-			t.Fatalf("error while truncating lock file during test setup: %s", err)
+		// Achieve this by deleting the dep lock file from the copied fixtures
+		if err := os.Remove(filepath.Join(wd.RootModuleDir(), dependencyLockFilename)); err != nil {
+			t.Fatalf("error while deleting lock file during test setup: %s", err)
 		}
 
 		b, err := os.ReadFile("source-pss.tfstate")
