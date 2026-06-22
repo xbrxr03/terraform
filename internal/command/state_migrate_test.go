@@ -104,7 +104,7 @@ func TestStateMigrate_fromBackendToStateStore(t *testing.T) {
 	}
 
 	expectedMsg := []string{
-		"Initializing provider plugin for state store \"destination\"...\n- Reusing previous version of hashicorp/test from the dependency lock file",
+		"Initializing provider plugin for state store \"test_store\"...\n- Reusing previous version of hashicorp/test from the dependency lock file",
 		`Migrating state from backend "local" to state store "test_store" (registry.terraform.io/hashicorp/test)...`,
 	}
 	for _, expectedMsg := range expectedMsg {
@@ -184,9 +184,9 @@ func TestStateMigrate_fromStateStoreToStateStore_inSingleProvider(t *testing.T) 
 		}
 
 		expectedMsg := []string{
+			"Initializing provider plugin for state store \"test_src\"...\n- Reusing previous version of hashicorp/test from the dependency lock file",
+			"Initializing provider plugin for state store \"test_dst\"...\n- Reusing previous version of hashicorp/test from the dependency lock file",
 			`Migrating state from state store "test_src" (registry.terraform.io/hashicorp/test) to state store "test_dst" (registry.terraform.io/hashicorp/test)...`,
-			"Initializing provider plugin for state store \"source\"...\n- Reusing previous version of hashicorp/test from the dependency lock file",
-			"Initializing provider plugin for state store \"destination\"...\n- Reusing previous version of hashicorp/test from the dependency lock file",
 		}
 		for _, expectedMsg := range expectedMsg {
 			if !strings.Contains(out.Stdout(), expectedMsg) {
@@ -269,9 +269,9 @@ func TestStateMigrate_fromStateStoreToStateStore_inSingleProvider(t *testing.T) 
 		}
 
 		expectedMsg := []string{
+			"Initializing provider plugin for state store \"test_src\"...\n- Finding hashicorp/test versions matching \"1.2.3\"...\n- Installing hashicorp/test v1.2.3...\n- Installed hashicorp/test v1.2.3 (verified checksum)",
+			"Initializing provider plugin for state store \"test_dst\"...\n- Reusing previous version of hashicorp/test from the dependency lock file\n- Using previously-installed hashicorp/test v1.2.3",
 			`Migrating state from state store "test_src" (registry.terraform.io/hashicorp/test) to state store "test_dst" (registry.terraform.io/hashicorp/test)...`,
-			"Initializing provider plugin for state store \"source\"...\n- Finding hashicorp/test versions matching \"1.2.3\"...\n- Installing hashicorp/test v1.2.3...\n- Installed hashicorp/test v1.2.3 (verified checksum)",
-			"Initializing provider plugin for state store \"destination\"...\n- Reusing previous version of hashicorp/test from the dependency lock file\n- Using previously-installed hashicorp/test v1.2.3",
 		}
 		for _, expectedMsg := range expectedMsg {
 			if !strings.Contains(out.Stdout(), expectedMsg) {
@@ -350,7 +350,7 @@ func TestStateMigrate_fromStateStoreToBackend(t *testing.T) {
 	}
 
 	expectedMsg := []string{
-		"Initializing provider plugin for state store \"source\"...\n- Reusing previous version of hashicorp/test from the dependency lock file",
+		"Initializing provider plugin for state store \"test_store\"...\n- Reusing previous version of hashicorp/test from the dependency lock file",
 		`Migrating state from state store "test_store" (registry.terraform.io/hashicorp/test) to backend "local"...`,
 	}
 	for _, expectedMsg := range expectedMsg {
